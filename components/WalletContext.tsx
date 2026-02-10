@@ -24,6 +24,7 @@ interface WalletContextState {
     connecting: boolean;
     connect: () => Promise<void>;
     disconnect: () => Promise<void>;
+    signTransaction: (transaction: Transaction) => Promise<Transaction>;
     sendTransaction: (transaction: Transaction, connection: Connection) => Promise<string>;
     connection: Connection;
 }
@@ -77,23 +78,42 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         const provider = getProvider();
         if (!provider) return;
 
-        // Try eager / silent connect
-        provider.connect({ onlyIfTrusted: true }).then(({ publicKey: pk }) => {
-            setPublicKey(new PublicKey(pk.toBase58()));
-        }).catch(() => { /* user hasn't granted permission yet – that's fine */ });
+        // Auto-reconnect if user has previously connected
+        if (localStorage.getItem('walletConnected') === 'true') {
+            provider.connect({ onlyIfTrusted: true }).then(({ publicKey: pk }) => {
+                setPublicKey(new PublicKey(pk.toBase58()));
+            }).catch(() => {
+                localStorage.removeItem('walletConnected');
+            });
+        }
 
         const handleAccountChanged = (pk: unknown) => {
             if (pk) {
                 setPublicKey(new PublicKey((pk as { toBase58(): string }).toBase58()));
             } else {
                 setPublicKey(null);
+                localStorage.removeItem('walletConnected');
             }
         };
 
+        const handleConnect = (pk: any) => {
+            setPublicKey(new PublicKey(pk.toBase58()));
+            localStorage.setItem('walletConnected', 'true');
+        };
+
+        const handleDisconnect = () => {
+            setPublicKey(null);
+            localStorage.removeItem('walletConnected');
+        };
+
         provider.on('accountChanged', handleAccountChanged);
+        provider.on('connect', handleConnect);
+        provider.on('disconnect', handleDisconnect);
 
         return () => {
             provider.off('accountChanged', handleAccountChanged);
+            provider.off('connect', handleConnect);
+            provider.off('disconnect', handleDisconnect);
         };
     }, []);
 
@@ -108,8 +128,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
             setConnecting(true);
             const resp = await provider.connect();
             setPublicKey(new PublicKey(resp.publicKey.toBase58()));
+            localStorage.setItem('walletConnected', 'true');
         } catch (err: unknown) {
-            // User rejected the connection request — this is intentional, not an error.
             console.warn('Wallet connection cancelled or failed:', err);
         } finally {
             setConnecting(false);
@@ -123,7 +143,18 @@ export function WalletProvider({ children }: { children: ReactNode }) {
             await provider.disconnect();
         }
         setPublicKey(null);
+        localStorage.removeItem('walletConnected');
     }, []);
+
+    /* --- signTransaction ------------------------------------------ */
+    const signTransaction = useCallback(
+        async (transaction: Transaction) => {
+            const provider = getProvider();
+            if (!provider) throw new Error('Wallet not connected');
+            return await provider.signTransaction(transaction);
+        },
+        []
+    );
 
     /* --- sendTransaction ------------------------------------------ */
     const sendTransaction = useCallback(
@@ -150,10 +181,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
             connecting,
             connect,
             disconnect,
+            signTransaction,
             sendTransaction,
             connection,
         }),
-        [publicKey, connecting, connect, disconnect, sendTransaction, connection]
+        [publicKey, connecting, connect, disconnect, signTransaction, sendTransaction, connection]
     );
 
     return (
@@ -185,6 +217,7 @@ export function useConnection() {
 
 export function WalletConnectButton({ className }: { className?: string }) {
     const { publicKey, connected, connecting, connect, disconnect } = useWallet();
+    const [showDisconnect, setShowDisconnect] = useState(false);
 
     const label = connecting
         ? 'Connecting…'
@@ -192,11 +225,53 @@ export function WalletConnectButton({ className }: { className?: string }) {
             ? `${publicKey!.toBase58().slice(0, 4)}…${publicKey!.toBase58().slice(-4)}`
             : 'Connect Wallet';
 
+    if (connected) {
+        return (
+            <div className="relative group">
+                <button
+                    onClick={() => setShowDisconnect(!showDisconnect)}
+                    className={`${className ?? 'bg-indigo-600/20 text-indigo-400 border border-indigo-500/30'} flex items-center gap-2 font-bold px-6 py-2.5 rounded-xl transition-all hover:bg-indigo-600/30`}
+                >
+                    <div className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse" />
+                    {label}
+                </button>
+
+                {showDisconnect && (
+                    <div className="absolute top-full right-0 mt-2 w-48 bg-gray-900 border border-gray-800 rounded-xl overflow-hidden shadow-2xl z-50 animate-in fade-in zoom-in-95 duration-200">
+                        <div className="px-4 py-3 border-b border-gray-800">
+                            <p className="text-[10px] text-gray-500 uppercase font-bold tracking-wider">Connected Wallet</p>
+                            <p className="text-xs font-mono text-gray-300 truncate">{publicKey!.toBase58()}</p>
+                        </div>
+                        <button
+                            onClick={async () => {
+                                await disconnect();
+                                await connect();
+                                setShowDisconnect(false);
+                            }}
+                            className="w-full text-left px-4 py-3 text-sm text-gray-300 hover:bg-white/5 transition-colors font-medium flex items-center gap-2"
+                        >
+                            Change Wallet
+                        </button>
+                        <button
+                            onClick={() => {
+                                disconnect();
+                                setShowDisconnect(false);
+                            }}
+                            className="w-full text-left px-4 py-3 text-sm text-red-400 hover:bg-red-500/10 transition-colors font-bold flex items-center gap-2"
+                        >
+                            Disconnect
+                        </button>
+                    </div>
+                )}
+            </div>
+        );
+    }
+
     return (
         <button
-            onClick={connected ? disconnect : connect}
+            onClick={connect}
             disabled={connecting}
-            className={className ?? 'bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-6 py-2.5 rounded-xl transition-colors disabled:opacity-50'}
+            className={className ?? 'bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-6 py-2.5 rounded-xl transition-colors disabled:opacity-50 shadow-lg shadow-indigo-500/20'}
         >
             {label}
         </button>
